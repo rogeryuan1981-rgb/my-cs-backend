@@ -400,3 +400,60 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
   logger.info("Case deletion request submitted", { actorUid: request.auth.uid, recordId });
   return { submitted: true };
 });
+
+function initialCloseHandler(record) {
+  if (record.progress !== "結案" || record.isDeleted || record.isImported) return "";
+  const receiver = record.receiver;
+  if (typeof receiver !== "string" || !receiver.trim() || receiver.startsWith("系統")) return "";
+
+  const createdAt = Date.parse(record.createdAt);
+  if (!Number.isFinite(createdAt) || typeof record.closeTime !== "string") return "";
+  const taipeiCreatedMinute = new Date(createdAt + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
+  if (record.closeTime.trim().replace(" ", "T") !== taipeiCreatedMinute) return "";
+  if (record.assignee || (record.closedBy && record.closedBy !== receiver)) return "";
+
+  const replies = Array.isArray(record.replies) ? record.replies : [];
+  const conflictingReply = replies.some((reply) =>
+    reply?.user && reply.user !== receiver && String(reply.time || "").slice(0, 16) <= taipeiCreatedMinute);
+  return conflictingReply ? "" : receiver;
+}
+
+exports.backfillInitialCaseHandlers = onCall({ cors: true, timeoutSeconds: 120 }, async (request) => {
+  const actor = await authorize(db, request);
+  if (actor.role !== ROLES.ADMIN) {
+    throw new HttpsError("permission-denied", "只有後台管理者可以執行舊案件補填");
+  }
+  const { dryRun, cursor = "" } = request.data || {};
+  if (typeof dryRun !== "boolean" || typeof cursor !== "string" || cursor.includes("/")) {
+    throw new HttpsError("invalid-argument", "缺少補填模式或分頁資訊");
+  }
+
+  const pageSize = 200;
+  const collection = db.collection("cs_records");
+  let query = collection.where("progress", "==", "結案").orderBy(admin.firestore.FieldPath.documentId());
+  if (cursor) query = query.startAfter(cursor);
+  const page = await query.select("progress", "receiver", "assignee", "closedBy", "closeTime",
+    "createdAt", "isDeleted", "isImported", "replies").limit(pageSize).get();
+  const totals = { checked: page.size, eligible: 0, updated: 0, needsReview: 0, changedSinceScan: 0 };
+  for (const item of page.docs) {
+    const record = item.data();
+    const handler = initialCloseHandler(record);
+    if (!handler) {
+      if (!record.isDeleted && !record.assignee && !record.closedBy) totals.needsReview++;
+      continue;
+    }
+    totals.eligible++;
+    if (dryRun) continue;
+    const updated = await db.runTransaction(async (transaction) => {
+      const latest = (await transaction.get(item.ref)).data();
+      if (!latest || initialCloseHandler(latest) !== handler) return false;
+      transaction.update(item.ref, { assignee: handler, closedBy: handler });
+      return true;
+    });
+    if (updated) totals.updated++;
+    else totals.changedSinceScan++;
+  }
+  if (!dryRun) logger.info("Historical initial case handlers backfilled", { actorUid: request.auth.uid, ...totals });
+  const nextCursor = page.size === pageSize ? page.docs[page.docs.length - 1].id : "";
+  return { ...totals, nextCursor };
+});
