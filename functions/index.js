@@ -364,7 +364,7 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
       }
 
       if (record.progress === "結案") {
-        const finalHandler = record.assignee || record.closedBy;
+        const finalHandler = record.assignee || record.closedBy || getRecordedCaseCreator(record);
         if (!finalHandler) {
           throw new HttpsError("failed-precondition", "案件缺少最終處理人");
         }
@@ -401,24 +401,19 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
   return { submitted: true };
 });
 
-function initialCloseHandler(record) {
-  if (record.progress !== "結案" || record.isDeleted || record.isImported) return "";
-  const receiver = record.receiver;
-  if (typeof receiver !== "string" || !receiver.trim() || receiver.startsWith("系統")) return "";
-
-  const createdAt = Date.parse(record.createdAt);
-  if (!Number.isFinite(createdAt) || typeof record.closeTime !== "string") return "";
-  const taipeiCreatedMinute = new Date(createdAt + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
-  if (record.closeTime.trim().replace(" ", "T") !== taipeiCreatedMinute) return "";
-  if (record.assignee || (record.closedBy && record.closedBy !== receiver)) return "";
-
-  const replies = Array.isArray(record.replies) ? record.replies : [];
-  const conflictingReply = replies.some((reply) =>
-    reply?.user && reply.user !== receiver && String(reply.time || "").slice(0, 16) <= taipeiCreatedMinute);
-  return conflictingReply ? "" : receiver;
+function getRecordedCaseCreator(record) {
+  const creator = record.receiver;
+  return typeof creator === "string" && creator.trim() && creator !== "系統防呆自動補登"
+    ? creator
+    : "";
 }
 
-exports.backfillInitialCaseHandlers = onCall({ cors: true, timeoutSeconds: 120 }, async (request) => {
+function getUnassignedClosedCaseCreator(record) {
+  if (!record || record.progress !== "結案" || record.isDeleted || record.assignee || record.closedBy) return "";
+  return getRecordedCaseCreator(record);
+}
+
+exports.backfillClosedCaseHandlers = onCall({ cors: true, timeoutSeconds: 120 }, async (request) => {
   const actor = await authorize(db, request);
   if (actor.role !== ROLES.ADMIN) {
     throw new HttpsError("permission-denied", "只有後台管理者可以執行舊案件補填");
@@ -432,28 +427,36 @@ exports.backfillInitialCaseHandlers = onCall({ cors: true, timeoutSeconds: 120 }
   const collection = db.collection("cs_records");
   let query = collection.where("progress", "==", "結案").orderBy(admin.firestore.FieldPath.documentId());
   if (cursor) query = query.startAfter(cursor);
-  const page = await query.select("progress", "receiver", "assignee", "closedBy", "closeTime",
-    "createdAt", "isDeleted", "isImported", "replies").limit(pageSize).get();
+  const page = await query.select("progress", "receiver", "assignee", "closedBy", "isDeleted").limit(pageSize).get();
   const totals = { checked: page.size, eligible: 0, updated: 0, needsReview: 0, changedSinceScan: 0 };
+  const eligible = [];
   for (const item of page.docs) {
     const record = item.data();
-    const handler = initialCloseHandler(record);
-    if (!handler) {
-      if (!record.isDeleted && !record.assignee && !record.closedBy) totals.needsReview++;
-      continue;
+    const handler = getUnassignedClosedCaseCreator(record);
+    if (handler) {
+      eligible.push({ item, handler });
+    } else if (!record.isDeleted && !record.assignee && !record.closedBy) {
+      totals.needsReview++;
     }
-    totals.eligible++;
-    if (dryRun) continue;
-    const updated = await db.runTransaction(async (transaction) => {
-      const latest = (await transaction.get(item.ref)).data();
-      if (!latest || initialCloseHandler(latest) !== handler) return false;
-      transaction.update(item.ref, { assignee: handler, closedBy: handler });
-      return true;
-    });
-    if (updated) totals.updated++;
-    else totals.changedSinceScan++;
   }
-  if (!dryRun) logger.info("Historical initial case handlers backfilled", { actorUid: request.auth.uid, ...totals });
+
+  totals.eligible = eligible.length;
+  if (!dryRun) {
+    const concurrentWrites = 10;
+    for (let offset = 0; offset < eligible.length; offset += concurrentWrites) {
+      const outcomes = await Promise.all(eligible.slice(offset, offset + concurrentWrites).map(({ item, handler }) =>
+        db.runTransaction(async (transaction) => {
+          const latest = (await transaction.get(item.ref)).data();
+          if (getUnassignedClosedCaseCreator(latest) !== handler) return false;
+          transaction.update(item.ref, { assignee: handler, closedBy: handler });
+          return true;
+        })
+      ));
+      totals.updated += outcomes.filter(Boolean).length;
+      totals.changedSinceScan += outcomes.filter((updated) => !updated).length;
+    }
+    logger.info("Historical unassigned closed case handlers backfilled", { actorUid: request.auth.uid, ...totals });
+  }
   const nextCursor = page.size === pageSize ? page.docs[page.docs.length - 1].id : "";
   return { ...totals, nextCursor };
 });
