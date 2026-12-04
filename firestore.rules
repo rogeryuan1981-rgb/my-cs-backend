@@ -33,9 +33,6 @@ service cloud.firestore {
 
     match /cs_users/{id} {
       // Directory and session reads go through Functions to exclude legacy credential fields.
-      allow create: if admin() && request.resource.data.keys().hasOnly([
-        'username', 'role', 'createdAt', 'region', 'lineUserId', 'forcePasswordChange'
-      ]) && request.resource.data.role in ['後台管理者', '一般使用者', '紀錄檢視者'];
       allow update: if (admin() && changes().hasOnly([
         'region', 'lineUserId', 'canAssignWhenClosed', 'operationProxy', 'isDisabled'
       ])) || (member() && request.auth.token.csProfileId == id && changes().hasOnly([
