@@ -30,6 +30,7 @@ jobs:
       - name: Deploy to Firebase Functions
         uses: w9jds/firebase-action@master
         with:
-          args: deploy --only firestore:indexes,firestore:rules,functions --force
+          # Firestore rules are tested in CI and published separately by a Firebase console administrator.
+          args: deploy --only firestore:indexes,functions --force
         env:
           GCP_SA_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
