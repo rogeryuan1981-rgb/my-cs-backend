@@ -207,7 +207,13 @@ exports.queryRecords = onCall({ cors: true }, async (request) => {
 /** 統計與匯出用：只有開啟報表或按下匯出時才讀取完整指定範圍。 */
 exports.reportRecords = onCall({ cors: true, timeoutSeconds: 120, memory: "512MiB" }, async (request) => {
   const result = await reportRecords(db, request);
-  console.log("reportRecords", { strategy: result.strategy, returned: result.records.length, hasMore: Boolean(result.reportCursor) });
+  logger.info("Customer service records report read", {
+    actorUid: request.auth?.uid,
+    strategy: result.strategy,
+    returned: result.records.length,
+    hasMore: Boolean(result.reportCursor),
+    requestedExport: request.data?.reportType === "export",
+  });
   return result;
 });
 
@@ -220,7 +226,16 @@ function publicProfile(user) {
 }
 
 exports.openCsSession = onCall({ cors: true }, async (request) => {
-  const user = await authorize(db, request);
+  let user;
+  try {
+    user = await authorize(db, request);
+  } catch (error) {
+    if (error.code === "permission-denied" && request.auth?.uid) {
+      logger.warn("Customer service session denied", { actorUid: request.auth.uid });
+    }
+    throw error;
+  }
+  logger.info("Customer service session opened", { actorUid: request.auth.uid });
   if (request.auth.token.csProfileId !== user.id) {
     const authUser = await admin.auth().getUser(request.auth.uid);
     await admin.auth().setCustomUserClaims(request.auth.uid, {
