@@ -1,0 +1,87 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function linkedProfile() {
+      return request.auth != null && request.auth.token.get('csProfileId', '') is string
+        && request.auth.token.get('csProfileId', '') != ''
+        && exists(/databases/$(database)/documents/cs_users/$(request.auth.token.csProfileId));
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/cs_users/$(request.auth.token.csProfileId)).data;
+    }
+    function member() {
+      return linkedProfile() && profile().get('isDisabled', false) == false
+        && profile().role in ['後台管理者', '一般使用者', '紀錄檢視者'];
+    }
+    function admin() {
+      return member() && profile().role == '後台管理者';
+    }
+    function staff() {
+      return member() && profile().role in ['後台管理者', '一般使用者'];
+    }
+    function changes() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+    function adminCaseReview() {
+      return resource.data.get('deleteRequest', {}).get('status', '') == 'pending'
+        && request.resource.data.deleteRequest.status in ['approved', 'rejected']
+        && request.resource.data.deleteRequest.diff(resource.data.deleteRequest).affectedKeys()
+          .hasOnly(['status', 'rejectReason', 'rejectedBy', 'rejectTime'])
+        && changes().hasOnly(['deleteRequest', 'isDeleted', 'deletedAt', 'deletedBy']);
+    }
+
+    match /cs_users/{id} {
+      // Directory and session reads go through Functions to exclude legacy credential fields.
+      allow create: if admin() && request.resource.data.keys().hasOnly([
+        'username', 'role', 'createdAt', 'region', 'lineUserId', 'forcePasswordChange'
+      ]) && request.resource.data.role in ['後台管理者', '一般使用者', '紀錄檢視者'];
+      allow update: if (admin() && changes().hasOnly([
+        'region', 'lineUserId', 'canAssignWhenClosed', 'operationProxy', 'isDisabled'
+      ])) || (member() && request.auth.token.csProfileId == id && changes().hasOnly([
+        'photoURL', 'leaveStart', 'leaveEnd', 'delegateUser', 'forcePasswordChange'
+      ]));
+      allow delete: if admin();
+    }
+
+    match /cs_records/{id} {
+      allow read: if member();
+      allow create: if !request.resource.data.keys().hasAny(['deleteRequest']) &&
+        (admin() || (staff() && request.resource.data.receiver == profile().username
+          && request.resource.data.get('isDeleted', false) == false
+          && !request.resource.data.keys().hasAny(['deletedAt', 'deletedBy'])
+          && (request.resource.data.progress != '結案'
+            ? request.resource.data.get('closedBy', '') == ''
+            : (request.resource.data.get('closedBy', '') == profile().username
+              || (profile().get('canAssignWhenClosed', false)
+                && request.resource.data.get('assignee', '') != ''
+                && request.resource.data.get('closedBy', '') == request.resource.data.assignee)))));
+      allow update: if admin() && (!changes().hasAny(['deleteRequest']) || adminCaseReview());
+      allow delete: if admin();
+    }
+
+    match /cs_settings/{id} {
+      allow read: if member();
+      allow write: if admin();
+    }
+    match /cs_knowledge/{id} {
+      allow read: if member();
+      allow write: if admin();
+    }
+    match /mohw_institutions/{id} {
+      allow read: if staff();
+      allow write: if admin();
+    }
+
+    match /cs_knowledge_discussions/{id} {
+      allow read: if member();
+      allow create: if member() && request.resource.data.author == profile().username
+        && request.resource.data.readBy == [profile().username];
+      allow update: if member() && changes().hasOnly(['readBy'])
+        && profile().username in resource.data.mentions
+        && request.resource.data.readBy.toSet() ==
+          resource.data.get('readBy', []).toSet().union([profile().username].toSet());
+      allow delete: if admin();
+    }
+  }
+}
