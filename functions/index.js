@@ -245,14 +245,65 @@ exports.listCsDirectory = onCall({ cors: true }, async (request) => {
   };
 });
 
+async function mayMaintainRecord(transaction, record, user) {
+  if (user.role === ROLES.ADMIN) return true;
+  const owners = [...new Set([record.receiver, record.assignee].filter(Boolean))];
+  if (owners.includes(user.username)) return true;
+  if (owners.length === 0) return false;
+  const profiles = await transaction.get(db.collection("cs_users").where("username", "in", owners));
+  return profiles.docs.some((profile) => profile.get("operationProxy") === user.username);
+}
+
+exports.updateCsCaseMaintenance = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
+    throw new HttpsError("permission-denied", "沒有案件維護權限");
+  }
+  const { recordId, expectedProgress, updates } = request.data || {};
+  if (typeof recordId !== "string" || !recordId || recordId.includes("/")
+      || !updates || typeof updates.progress !== "string" || !updates.progress) {
+    throw new HttpsError("invalid-argument", "案件維護資料不完整");
+  }
+  const fields = [
+    "progress", "assignee", "extraInfo", "instCode", "instName", "instLevel", "replies", "replyContent", "editLogs",
+  ];
+  const recordRef = db.collection("cs_records").doc(recordId);
+  await db.runTransaction(async (transaction) => {
+    const record = (await transaction.get(recordRef)).data();
+    if (!record || record.isDeleted || record.progress !== expectedProgress
+        || (record.progress === "結案" && record.instCode !== "999")) {
+      throw new HttpsError("failed-precondition", "案件狀態已變更，請重新開啟");
+    }
+    if (!(await mayMaintainRecord(transaction, record, user))) {
+      throw new HttpsError("permission-denied", "沒有此案件的維護權限");
+    }
+    const changes = Object.fromEntries(fields.filter((field) => Object.hasOwn(updates, field))
+      .map((field) => [field, updates[field]]));
+    if (changes.progress === "結案") {
+      changes.assignee = "";
+      if (record.progress !== "結案") {
+        changes.closedBy = record.assignee || user.username;
+        changes.closeTime = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
+      } else if (record.assignee && !record.closedBy) {
+        changes.closedBy = record.assignee;
+      }
+    } else if (record.progress === "結案") {
+      changes.closedBy = "";
+      changes.closeTime = "";
+    }
+    transaction.update(recordRef, changes);
+  });
+  return { updated: true };
+});
+
 exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
   const user = await authorize(db, request);
   if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
-    logger.warn("Closed case deletion request denied", { actorUid: request.auth.uid, code: "role" });
+    logger.warn("Case deletion request denied", { actorUid: request.auth.uid, code: "role" });
     throw new HttpsError("permission-denied", "沒有申請刪除權限");
   }
 
-  const { recordId, reason } = request.data || {};
+  const { recordId, reason, expectedProgress = "結案" } = request.data || {};
   if (typeof recordId !== "string" || !recordId.trim() || recordId.includes("/")
       || typeof reason !== "string" || !reason.trim() || reason.length > 5000) {
     throw new HttpsError("invalid-argument", "請提供案件與刪除申請原因（最多 5,000 字）");
@@ -263,19 +314,23 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
     await db.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(recordRef);
       const record = snapshot.data();
-      if (!record || record.isDeleted || record.progress !== "結案") {
+      if (!record || record.isDeleted || record.progress !== expectedProgress) {
         throw new HttpsError("failed-precondition", "案件目前無法申請刪除");
       }
 
-      const finalHandler = record.assignee || record.closedBy;
-      if (!finalHandler) {
-        throw new HttpsError("failed-precondition", "案件缺少最終處理人");
-      }
-      if (finalHandler !== user.username) {
-        const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
-        if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
-          throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+      if (record.progress === "結案") {
+        const finalHandler = record.assignee || record.closedBy;
+        if (!finalHandler) {
+          throw new HttpsError("failed-precondition", "案件缺少最終處理人");
         }
+        if (finalHandler !== user.username) {
+          const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
+          if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
+            throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+          }
+        }
+      } else if (!(await mayMaintainRecord(transaction, record, user))) {
+        throw new HttpsError("permission-denied", "沒有此案件的申請權限");
       }
       if (["pending", "approved"].includes(record.deleteRequest?.status)) {
         throw new HttpsError("already-exists", "案件已有刪除申請");
@@ -293,10 +348,10 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
     });
   } catch (error) {
     if (error.code === "permission-denied") {
-      logger.warn("Closed case deletion request denied", { actorUid: request.auth.uid, code: "eligibility" });
+      logger.warn("Case deletion request denied", { actorUid: request.auth.uid, code: "eligibility" });
     }
     throw error;
   }
-  logger.info("Closed case deletion request submitted", { actorUid: request.auth.uid, recordId });
+  logger.info("Case deletion request submitted", { actorUid: request.auth.uid, recordId });
   return { submitted: true };
 });
