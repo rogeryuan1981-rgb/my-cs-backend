@@ -3,6 +3,7 @@ const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const axios = require("axios");
 const { queryRecords, reportRecords, authorize, ROLES } = require("./recordQueries");
+const { logger } = require("firebase-functions");
 const { calculateWorkingHours, getTaipeiDateString, resolveNotificationTarget, wasNotifiedToday } = require("./overdue");
 
 // 初始化 Firebase Admin SDK
@@ -210,9 +211,44 @@ exports.reportRecords = onCall({ cors: true, timeoutSeconds: 120, memory: "512Mi
   return result;
 });
 
+function publicProfile(user) {
+  const fields = [
+    "id", "username", "role", "isDisabled", "photoURL", "region", "canAssignWhenClosed",
+    "operationProxy", "leaveStart", "leaveEnd", "delegateUser", "forcePasswordChange",
+  ];
+  return Object.fromEntries(fields.filter((field) => user[field] !== undefined).map((field) => [field, user[field]]));
+}
+
+exports.openCsSession = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  if (request.auth.token.csProfileId !== user.id) {
+    const authUser = await admin.auth().getUser(request.auth.uid);
+    await admin.auth().setCustomUserClaims(request.auth.uid, {
+      ...authUser.customClaims,
+      csProfileId: user.id,
+    });
+    return { profile: publicProfile(user), refreshToken: true };
+  }
+  return { profile: publicProfile(user), refreshToken: false };
+});
+
+exports.listCsDirectory = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  const snapshot = await db.collection("cs_users").get();
+  return {
+    users: snapshot.docs.map((entry) => {
+      const data = entry.data();
+      const profile = publicProfile({ ...data, id: entry.id });
+      if (user.role === ROLES.ADMIN) profile.lineUserId = data.lineUserId || "";
+      return profile;
+    }),
+  };
+});
+
 exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
   const user = await authorize(db, request);
   if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
+    logger.warn("Closed case deletion request denied", { actorUid: request.auth.uid, code: "role" });
     throw new HttpsError("permission-denied", "沒有申請刪除權限");
   }
 
@@ -223,36 +259,44 @@ exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
   }
 
   const recordRef = db.collection("cs_records").doc(recordId);
-  await db.runTransaction(async (transaction) => {
-    const snapshot = await transaction.get(recordRef);
-    const record = snapshot.data();
-    if (!record || record.isDeleted || record.progress !== "結案") {
-      throw new HttpsError("failed-precondition", "案件目前無法申請刪除");
-    }
-
-    const finalHandler = record.assignee || record.closedBy;
-    if (!finalHandler) {
-      throw new HttpsError("failed-precondition", "案件缺少最終處理人");
-    }
-    if (finalHandler !== user.username) {
-      const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
-      if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
-        throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+  try {
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(recordRef);
+      const record = snapshot.data();
+      if (!record || record.isDeleted || record.progress !== "結案") {
+        throw new HttpsError("failed-precondition", "案件目前無法申請刪除");
       }
-    }
-    if (["pending", "approved"].includes(record.deleteRequest?.status)) {
-      throw new HttpsError("already-exists", "案件已有刪除申請");
-    }
 
-    const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
-    transaction.update(recordRef, {
-      deleteRequest: {
-        status: "pending",
-        reason: reason.trim(),
-        requestedBy: user.username,
-        requestTime: taipeiNow.toISOString().slice(0, 16),
-      },
+      const finalHandler = record.assignee || record.closedBy;
+      if (!finalHandler) {
+        throw new HttpsError("failed-precondition", "案件缺少最終處理人");
+      }
+      if (finalHandler !== user.username) {
+        const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
+        if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
+          throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+        }
+      }
+      if (["pending", "approved"].includes(record.deleteRequest?.status)) {
+        throw new HttpsError("already-exists", "案件已有刪除申請");
+      }
+
+      const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
+      transaction.update(recordRef, {
+        deleteRequest: {
+          status: "pending",
+          reason: reason.trim(),
+          requestedBy: user.username,
+          requestTime: taipeiNow.toISOString().slice(0, 16),
+        },
+      });
     });
-  });
+  } catch (error) {
+    if (error.code === "permission-denied") {
+      logger.warn("Closed case deletion request denied", { actorUid: request.auth.uid, code: "eligibility" });
+    }
+    throw error;
+  }
+  logger.info("Closed case deletion request submitted", { actorUid: request.auth.uid, recordId });
   return { submitted: true };
 });
