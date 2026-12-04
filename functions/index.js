@@ -245,6 +245,36 @@ exports.listCsDirectory = onCall({ cors: true }, async (request) => {
   };
 });
 
+exports.createCsUser = onCall({ cors: true }, async (request) => {
+  const actor = await authorize(db, request);
+  if (actor.role !== ROLES.ADMIN) throw new HttpsError("permission-denied", "只有管理員可以新增帳號");
+  const { newUsername, password, role, lineUserId = "" } = request.data || {};
+  const username = typeof newUsername === "string" ? newUsername.trim() : "";
+  if (!username || username.length > 80 || typeof password !== "string" || password.length < 6
+      || !Object.values(ROLES).includes(role) || typeof lineUserId !== "string") {
+    throw new HttpsError("invalid-argument", "帳號、密碼或權限資料不正確");
+  }
+  const existing = await db.collection("cs_users").where("username", "==", username).limit(1).get();
+  if (!existing.empty) throw new HttpsError("already-exists", "帳號名稱已存在");
+
+  const email = `${encodeURIComponent(username).replace(/%/g, "_")}@cs.local`.toLowerCase();
+  let authUser;
+  try {
+    authUser = await admin.auth().createUser({ email, password });
+  } catch (error) {
+    if (error.code === "auth/email-already-exists") throw new HttpsError("already-exists", "登入帳號已存在，請檢查 Firebase Authentication");
+    throw error;
+  }
+
+  const profileRef = db.collection("cs_users").doc(authUser.uid);
+  await profileRef.create({
+    username, role, authUid: authUser.uid, lineUserId: lineUserId.trim(),
+    createdAt: new Date().toISOString(), region: "", forcePasswordChange: true,
+  });
+  logger.info("Customer service account provisioned", { actorUid: request.auth.uid, profileId: profileRef.id });
+  return { created: true };
+});
+
 async function mayMaintainRecord(transaction, record, user) {
   if (user.role === ROLES.ADMIN) return true;
   const owners = [...new Set([record.receiver, record.assignee].filter(Boolean))];
