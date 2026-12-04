@@ -115,9 +115,12 @@ async function authorize(db, request) {
   const expectedEmail = `${encodeURIComponent(username).replace(/%/g, "_")}@cs.local`.toLowerCase();
   if (email !== expectedEmail) throw new HttpsError("permission-denied", "登入身分與使用者資料不符");
 
-  const snapshot = await db.collection("cs_users").where("username", "==", username).limit(1).get();
-  if (snapshot.empty) throw new HttpsError("permission-denied", "沒有客服系統使用權限");
-  const profile = { id: snapshot.docs[0].id, ...snapshot.docs[0].data() };
+  const snapshot = await db.collection("cs_users").where("username", "==", username).limit(2).get();
+  if (snapshot.docs.length !== 1) throw new HttpsError("permission-denied", "沒有唯一的客服系統帳號");
+  const profile = { ...snapshot.docs[0].data(), id: snapshot.docs[0].id };
+  if (profile.authUid && profile.authUid !== request.auth.uid) {
+    throw new HttpsError("permission-denied", "登入身分與帳號不符");
+  }
   if (profile.isDisabled) throw new HttpsError("permission-denied", "此帳號已停用");
   return profile;
 }
