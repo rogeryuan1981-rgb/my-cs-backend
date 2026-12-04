@@ -209,3 +209,50 @@ exports.reportRecords = onCall({ cors: true, timeoutSeconds: 120, memory: "512Mi
   console.log("reportRecords", { strategy: result.strategy, returned: result.records.length, hasMore: Boolean(result.reportCursor) });
   return result;
 });
+
+exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
+    throw new HttpsError("permission-denied", "沒有申請刪除權限");
+  }
+
+  const { recordId, reason } = request.data || {};
+  if (typeof recordId !== "string" || !recordId.trim() || recordId.includes("/")
+      || typeof reason !== "string" || !reason.trim() || reason.length > 5000) {
+    throw new HttpsError("invalid-argument", "請提供案件與刪除申請原因（最多 5,000 字）");
+  }
+
+  const recordRef = db.collection("cs_records").doc(recordId);
+  await db.runTransaction(async (transaction) => {
+    const snapshot = await transaction.get(recordRef);
+    const record = snapshot.data();
+    if (!record || record.isDeleted || record.progress !== "結案") {
+      throw new HttpsError("failed-precondition", "案件目前無法申請刪除");
+    }
+
+    const finalHandler = record.assignee || record.closedBy;
+    if (!finalHandler) {
+      throw new HttpsError("failed-precondition", "案件缺少最終處理人");
+    }
+    if (finalHandler !== user.username) {
+      const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
+      if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
+        throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+      }
+    }
+    if (["pending", "approved"].includes(record.deleteRequest?.status)) {
+      throw new HttpsError("already-exists", "案件已有刪除申請");
+    }
+
+    const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
+    transaction.update(recordRef, {
+      deleteRequest: {
+        status: "pending",
+        reason: reason.trim(),
+        requestedBy: user.username,
+        requestTime: taipeiNow.toISOString().slice(0, 16),
+      },
+    });
+  });
+  return { submitted: true };
+});
