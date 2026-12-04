@@ -1,5 +1,9 @@
 const { HttpsError } = require("firebase-functions/v2/https");
 const { FieldPath } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
+
+// Existing Firebase identities were checked before this rollout. New accounts receive an explicit UID binding.
+const LEGACY_AUTH_CUTOFF = Date.parse("2026-12-04T02:53:55Z");
 
 const ROLES = {
   ADMIN: "後台管理者",
@@ -122,6 +126,14 @@ async function authorize(db, request) {
     throw new HttpsError("permission-denied", "登入身分與帳號不符");
   }
   if (profile.isDisabled) throw new HttpsError("permission-denied", "此帳號已停用");
+  if (!profile.authUid) {
+    const identity = await getAuth().getUser(request.auth.uid);
+    const createdAt = Date.parse(identity.metadata.creationTime || "");
+    if (identity.disabled || identity.email?.toLowerCase() !== expectedEmail
+        || !Number.isFinite(createdAt) || createdAt > LEGACY_AUTH_CUTOFF) {
+      throw new HttpsError("permission-denied", "舊帳號須由管理員確認登入身分");
+    }
+  }
   return profile;
 }
 
