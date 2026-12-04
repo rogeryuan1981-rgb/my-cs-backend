@@ -1,5 +1,9 @@
 const { HttpsError } = require("firebase-functions/v2/https");
 const { FieldPath } = require("firebase-admin/firestore");
+const { getAuth } = require("firebase-admin/auth");
+
+// Existing Firebase identities were checked before this rollout. New accounts receive an explicit UID binding.
+const LEGACY_AUTH_CUTOFF = Date.parse("2026-12-04T02:53:55Z");
 
 const ROLES = {
   ADMIN: "後台管理者",
@@ -115,10 +119,21 @@ async function authorize(db, request) {
   const expectedEmail = `${encodeURIComponent(username).replace(/%/g, "_")}@cs.local`.toLowerCase();
   if (email !== expectedEmail) throw new HttpsError("permission-denied", "登入身分與使用者資料不符");
 
-  const snapshot = await db.collection("cs_users").where("username", "==", username).limit(1).get();
-  if (snapshot.empty) throw new HttpsError("permission-denied", "沒有客服系統使用權限");
-  const profile = { id: snapshot.docs[0].id, ...snapshot.docs[0].data() };
+  const snapshot = await db.collection("cs_users").where("username", "==", username).limit(2).get();
+  if (snapshot.docs.length !== 1) throw new HttpsError("permission-denied", "沒有唯一的客服系統帳號");
+  const profile = { ...snapshot.docs[0].data(), id: snapshot.docs[0].id };
+  if (profile.authUid && profile.authUid !== request.auth.uid) {
+    throw new HttpsError("permission-denied", "登入身分與帳號不符");
+  }
   if (profile.isDisabled) throw new HttpsError("permission-denied", "此帳號已停用");
+  if (!profile.authUid) {
+    const identity = await getAuth().getUser(request.auth.uid);
+    const createdAt = Date.parse(identity.metadata.creationTime || "");
+    if (identity.disabled || identity.email?.toLowerCase() !== expectedEmail
+        || !Number.isFinite(createdAt) || createdAt > LEGACY_AUTH_CUTOFF) {
+      throw new HttpsError("permission-denied", "舊帳號須由管理員確認登入身分");
+    }
+  }
   return profile;
 }
 

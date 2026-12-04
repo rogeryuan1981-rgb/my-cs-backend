@@ -3,6 +3,7 @@ const { onCall, HttpsError } = require("firebase-functions/v2/https");
 const admin = require("firebase-admin");
 const axios = require("axios");
 const { queryRecords, reportRecords, authorize, ROLES } = require("./recordQueries");
+const { logger } = require("firebase-functions");
 const { calculateWorkingHours, getTaipeiDateString, resolveNotificationTarget, wasNotifiedToday } = require("./overdue");
 
 // 初始化 Firebase Admin SDK
@@ -206,6 +207,196 @@ exports.queryRecords = onCall({ cors: true }, async (request) => {
 /** 統計與匯出用：只有開啟報表或按下匯出時才讀取完整指定範圍。 */
 exports.reportRecords = onCall({ cors: true, timeoutSeconds: 120, memory: "512MiB" }, async (request) => {
   const result = await reportRecords(db, request);
-  console.log("reportRecords", { strategy: result.strategy, returned: result.records.length, hasMore: Boolean(result.reportCursor) });
+  logger.info("Customer service records report read", {
+    actorUid: request.auth?.uid,
+    strategy: result.strategy,
+    returned: result.records.length,
+    hasMore: Boolean(result.reportCursor),
+    requestedExport: request.data?.reportType === "export",
+  });
   return result;
+});
+
+function publicProfile(user) {
+  const fields = [
+    "id", "username", "role", "isDisabled", "photoURL", "region", "canAssignWhenClosed",
+    "operationProxy", "leaveStart", "leaveEnd", "delegateUser", "forcePasswordChange",
+  ];
+  return Object.fromEntries(fields.filter((field) => user[field] !== undefined).map((field) => [field, user[field]]));
+}
+
+exports.openCsSession = onCall({ cors: true }, async (request) => {
+  let user;
+  try {
+    user = await authorize(db, request);
+  } catch (error) {
+    if (error.code === "permission-denied" && request.auth?.uid) {
+      logger.warn("Customer service session denied", { actorUid: request.auth.uid });
+    }
+    throw error;
+  }
+  logger.info("Customer service session opened", { actorUid: request.auth.uid });
+  if (request.auth.token.csProfileId !== user.id) {
+    const authUser = await admin.auth().getUser(request.auth.uid);
+    await admin.auth().setCustomUserClaims(request.auth.uid, {
+      ...authUser.customClaims,
+      csProfileId: user.id,
+    });
+    return { profile: publicProfile(user), refreshToken: true };
+  }
+  return { profile: publicProfile(user), refreshToken: false };
+});
+
+exports.listCsDirectory = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  const snapshot = await db.collection("cs_users").get();
+  return {
+    users: snapshot.docs.map((entry) => {
+      const data = entry.data();
+      const profile = publicProfile({ ...data, id: entry.id });
+      if (user.role === ROLES.ADMIN) profile.lineUserId = data.lineUserId || "";
+      return profile;
+    }),
+  };
+});
+
+exports.createCsUser = onCall({ cors: true }, async (request) => {
+  const actor = await authorize(db, request);
+  if (actor.role !== ROLES.ADMIN) throw new HttpsError("permission-denied", "只有管理員可以新增帳號");
+  const { newUsername, password, role, lineUserId = "" } = request.data || {};
+  const username = typeof newUsername === "string" ? newUsername.trim() : "";
+  if (!username || username.length > 80 || typeof password !== "string" || password.length < 6
+      || !Object.values(ROLES).includes(role) || typeof lineUserId !== "string") {
+    throw new HttpsError("invalid-argument", "帳號、密碼或權限資料不正確");
+  }
+  const existing = await db.collection("cs_users").where("username", "==", username).limit(1).get();
+  if (!existing.empty) throw new HttpsError("already-exists", "帳號名稱已存在");
+
+  const email = `${encodeURIComponent(username).replace(/%/g, "_")}@cs.local`.toLowerCase();
+  let authUser;
+  try {
+    authUser = await admin.auth().createUser({ email, password });
+  } catch (error) {
+    if (error.code === "auth/email-already-exists") throw new HttpsError("already-exists", "登入帳號已存在，請檢查 Firebase Authentication");
+    throw error;
+  }
+
+  const profileRef = db.collection("cs_users").doc(authUser.uid);
+  await profileRef.create({
+    username, role, authUid: authUser.uid, lineUserId: lineUserId.trim(),
+    createdAt: new Date().toISOString(), region: "", forcePasswordChange: true,
+  });
+  logger.info("Customer service account provisioned", { actorUid: request.auth.uid, profileId: profileRef.id });
+  return { created: true };
+});
+
+async function mayMaintainRecord(transaction, record, user) {
+  if (user.role === ROLES.ADMIN) return true;
+  const owners = [...new Set([record.receiver, record.assignee].filter(Boolean))];
+  if (owners.includes(user.username)) return true;
+  if (owners.length === 0) return false;
+  const profiles = await transaction.get(db.collection("cs_users").where("username", "in", owners));
+  return profiles.docs.some((profile) => profile.get("operationProxy") === user.username);
+}
+
+exports.updateCsCaseMaintenance = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
+    throw new HttpsError("permission-denied", "沒有案件維護權限");
+  }
+  const { recordId, expectedProgress, updates } = request.data || {};
+  if (typeof recordId !== "string" || !recordId || recordId.includes("/")
+      || !updates || typeof updates.progress !== "string" || !updates.progress) {
+    throw new HttpsError("invalid-argument", "案件維護資料不完整");
+  }
+  const fields = [
+    "progress", "assignee", "extraInfo", "instCode", "instName", "instLevel", "replies", "replyContent", "editLogs",
+  ];
+  const recordRef = db.collection("cs_records").doc(recordId);
+  await db.runTransaction(async (transaction) => {
+    const record = (await transaction.get(recordRef)).data();
+    if (!record || record.isDeleted || record.progress !== expectedProgress
+        || (record.progress === "結案" && record.instCode !== "999")) {
+      throw new HttpsError("failed-precondition", "案件狀態已變更，請重新開啟");
+    }
+    if (!(await mayMaintainRecord(transaction, record, user))) {
+      throw new HttpsError("permission-denied", "沒有此案件的維護權限");
+    }
+    const changes = Object.fromEntries(fields.filter((field) => Object.hasOwn(updates, field))
+      .map((field) => [field, updates[field]]));
+    if (changes.progress === "結案") {
+      changes.assignee = "";
+      if (record.progress !== "結案") {
+        changes.closedBy = record.assignee || user.username;
+        changes.closeTime = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 16);
+      } else if (record.assignee && !record.closedBy) {
+        changes.closedBy = record.assignee;
+      }
+    } else if (record.progress === "結案") {
+      changes.closedBy = "";
+      changes.closeTime = "";
+    }
+    transaction.update(recordRef, changes);
+  });
+  return { updated: true };
+});
+
+exports.requestClosedCaseDeletion = onCall({ cors: true }, async (request) => {
+  const user = await authorize(db, request);
+  if (![ROLES.USER, ROLES.ADMIN].includes(user.role)) {
+    logger.warn("Case deletion request denied", { actorUid: request.auth.uid, code: "role" });
+    throw new HttpsError("permission-denied", "沒有申請刪除權限");
+  }
+
+  const { recordId, reason, expectedProgress = "結案" } = request.data || {};
+  if (typeof recordId !== "string" || !recordId.trim() || recordId.includes("/")
+      || typeof reason !== "string" || !reason.trim() || reason.length > 5000) {
+    throw new HttpsError("invalid-argument", "請提供案件與刪除申請原因（最多 5,000 字）");
+  }
+
+  const recordRef = db.collection("cs_records").doc(recordId);
+  try {
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(recordRef);
+      const record = snapshot.data();
+      if (!record || record.isDeleted || record.progress !== expectedProgress) {
+        throw new HttpsError("failed-precondition", "案件目前無法申請刪除");
+      }
+
+      if (record.progress === "結案") {
+        const finalHandler = record.assignee || record.closedBy;
+        if (!finalHandler) {
+          throw new HttpsError("failed-precondition", "案件缺少最終處理人");
+        }
+        if (finalHandler !== user.username) {
+          const handlers = await transaction.get(db.collection("cs_users").where("username", "==", finalHandler).limit(2));
+          if (handlers.size !== 1 || handlers.docs[0].get("operationProxy") !== user.username) {
+            throw new HttpsError("permission-denied", "只有最終處理人或其代理人可以申請");
+          }
+        }
+      } else if (!(await mayMaintainRecord(transaction, record, user))) {
+        throw new HttpsError("permission-denied", "沒有此案件的申請權限");
+      }
+      if (["pending", "approved"].includes(record.deleteRequest?.status)) {
+        throw new HttpsError("already-exists", "案件已有刪除申請");
+      }
+
+      const taipeiNow = new Date(Date.now() + 8 * 60 * 60 * 1000);
+      transaction.update(recordRef, {
+        deleteRequest: {
+          status: "pending",
+          reason: reason.trim(),
+          requestedBy: user.username,
+          requestTime: taipeiNow.toISOString().slice(0, 16),
+        },
+      });
+    });
+  } catch (error) {
+    if (error.code === "permission-denied") {
+      logger.warn("Case deletion request denied", { actorUid: request.auth.uid, code: "eligibility" });
+    }
+    throw error;
+  }
+  logger.info("Case deletion request submitted", { actorUid: request.auth.uid, recordId });
+  return { submitted: true };
 });
